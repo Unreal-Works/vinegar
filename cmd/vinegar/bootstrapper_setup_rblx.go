@@ -12,6 +12,7 @@ import (
 
 	"github.com/sewnie/rbxbin"
 	"github.com/sewnie/rbxweb"
+	"github.com/sewnie/wine/peutil"
 	"github.com/vinegarhq/vinegar/internal/dirs"
 	"github.com/vinegarhq/vinegar/internal/gutil"
 	"github.com/vinegarhq/vinegar/internal/netutil"
@@ -26,26 +27,56 @@ var (
 )
 
 func (b *bootstrapper) updateDeployment() error {
-	if err := b.setDeployment(); err != nil {
-		return fmt.Errorf("fetch: %w", err)
+	stop := b.performing()
+
+	b.message(L("Checking for updates"))
+	if b.cfg.Studio.ForcedVersion == "" {
+		d, err := rbxbin.GetDeployment(b.rbx, studio, b.cfg.Studio.Channel)
+		if err != nil {
+			stop()
+			return fmt.Errorf("fetch: %w", err)
+		}
+		b.bin = d
+	} else {
+		b.bin = &rbxbin.Deployment{
+			Type:    studio,
+			Channel: b.cfg.Studio.Channel,
+			GUID:    b.cfg.Studio.ForcedVersion,
+		}
 	}
+
+	gutil.IdleAdd(func() {
+		b.info.SetLabel(b.bin.Channel)
+	})
+
 	b.dir = filepath.Join(dirs.Versions, b.bin.GUID)
 
 	slog.Info("Using Deployment",
 		"guid", b.bin.GUID, "channel", b.bin.Channel)
 
-	if _, err := os.Stat(b.dir); err == nil {
+	// commandPath resolves to the current version's executable path,
+	// which may or may not exist.
+	// Rather than checking the directory exists, check if the
+	// final executable exists. Vinegar currently downloads this
+	// package *last*, so if any form of corruptiong occured while
+	// installing Roblox, the executable would be missing or corrupt.
+	f, err := peutil.Open(b.commandPath())
+	if err == nil {
+		f.Close()
 		b.message(L("Up to date"), "guid", b.bin.GUID)
 		return nil
 	}
 
-	b.message(L("Installing Studio"), "new", b.bin.GUID)
+	b.message(L("Installing Studio"),
+		"new", b.bin.GUID, "reason", errors.Unwrap(err))
 	// Remove all other deployments
 	removeUniqueFiles(dirs.Versions, []string{b.bin.GUID})
 
 	if err := os.MkdirAll(dirs.Downloads, 0o755); err != nil {
 		return err
 	}
+
+	stop()
 
 	if err := b.installDeployment(); err != nil {
 		return err
@@ -73,35 +104,9 @@ func (b *bootstrapper) updateDeployment() error {
 	return nil
 }
 
-func (b *bootstrapper) setDeployment() error {
-	defer b.performing()()
-
-	if b.cfg.Studio.ForcedVersion != "" {
-		b.bin = &rbxbin.Deployment{
-			Type:    studio,
-			Channel: b.cfg.Studio.Channel,
-			GUID:    b.cfg.Studio.ForcedVersion,
-		}
-		return nil
-	}
-
-	b.message(L("Checking for updates"))
-
-	d, err := rbxbin.GetDeployment(b.rbx, studio, b.cfg.Studio.Channel)
-	if err != nil {
-		return err
-	}
-
-	gutil.IdleAdd(func() {
-		b.info.SetLabel(d.Channel)
-	})
-
-	b.bin = d
-	return nil
-}
-
 func (b *bootstrapper) installDeployment() error {
 	stop := b.performing()
+	defer stop()
 
 	b.message(L("Finding Mirror"))
 	m, err := rbxbin.GetMirror()
@@ -167,6 +172,7 @@ func (b *bootstrapper) installPackages(
 	}
 
 	if err := group.Wait(); err != nil {
+		os.RemoveAll(b.dir)
 		return err
 	}
 
@@ -178,6 +184,14 @@ func (b *bootstrapper) installPackage(
 	pdirs rbxbin.PackageDirectories,
 	pkg *rbxbin.Package,
 ) error {
+	slog := slog.With("name", pkg.Name)
+
+	switch pkg.Name {
+	case "RobloxStudioInstaller.exe":
+		slog.Warn("Skipping package!")
+		return nil
+	}
+
 	src := filepath.Join(dirs.Downloads, pkg.Checksum)
 	dst, ok := pdirs[pkg.Name]
 	if !ok {
@@ -186,7 +200,7 @@ func (b *bootstrapper) installPackage(
 
 	if err := pkg.Verify(src); err != nil {
 		url := mirror.PackageURL(b.bin, pkg.Name)
-		slog.Info("Downloading package", "name", pkg.Name, "sum", pkg.Checksum)
+		slog.Info("Downloading package", "sum", pkg.Checksum)
 		if err := netutil.Download(url, src); err != nil {
 			return err
 		}
@@ -195,7 +209,7 @@ func (b *bootstrapper) installPackage(
 		}
 	}
 
-	slog.Info("Extracting package", "name", pkg.Name, "dest", dst)
+	slog.Info("Extracting package", "dest", dst)
 	return pkg.Extract(src, filepath.Join(b.dir, dst))
 }
 

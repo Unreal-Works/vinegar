@@ -1,18 +1,19 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
+	"path/filepath"
+	"strings"
 
-	"github.com/jwijenbergh/puregotk/v4/adw"
-	"github.com/jwijenbergh/puregotk/v4/gio"
-	"github.com/jwijenbergh/puregotk/v4/gobject"
-	"github.com/jwijenbergh/puregotk/v4/gtk"
-	"github.com/vinegarhq/vinegar/internal/adwaux"
+	"codeberg.org/puregotk/puregotk/v4/adw"
+	"codeberg.org/puregotk/puregotk/v4/gio"
+	"codeberg.org/puregotk/puregotk/v4/gobject"
+	"codeberg.org/puregotk/puregotk/v4/gtk"
+	"github.com/google/go-github/v80/github"
 	"github.com/vinegarhq/vinegar/internal/dirs"
 	"github.com/vinegarhq/vinegar/internal/gutil"
-
-	. "github.com/pojntfx/go-gettext/pkg/i18n"
 )
 
 type manager struct {
@@ -31,21 +32,11 @@ func (a *app) newManager() *manager {
 	m.builder.GetObject("window").Cast(&m.win)
 	m.win.SetApplication(&a.Application.Application)
 
-	var view adw.NavigationView
-	m.builder.GetObject("navigation").Cast(&view)
-	if !a.pfx.Exists() {
-		view.PushByTag("welcome")
-	}
-
-	var cmd gtk.Entry
-	m.builder.GetObject("cmd").Cast(&cmd)
+	cmd := gutil.GetObject[gtk.Entry](m.builder, "cmd")
 	cb := m.runWineCmd
 	cmd.ConnectActivate(&cb)
 
-	var page adw.PreferencesPage
-	m.builder.GetObject("main-page").Cast(&page)
-	adwaux.AddStructGroups(&page, a.cfg)
-
+	m.connectElements()
 	for name, fn := range map[string]any{
 		"save":  m.saveConfig,
 		"about": m.showAbout,
@@ -68,85 +59,89 @@ func (a *app) newManager() *manager {
 			gobject.SignalEmitByName(&cmd.Object, "activate")
 		},
 	} {
-		m.addAction(name, fn)
-	}
-
-	run := gio.NewSimpleAction("run", nil)
-	activate := func(_ gio.SimpleAction, p uintptr) {
-		m.app.errThread(m.run)
-	}
-	run.ConnectActivate(&activate)
-	m.win.AddAction(run)
-	run.Unref()
-	m.updateRunContent()
-
-	return &m
-}
-
-func (m *manager) addAction(name string, fn any) {
-	action := gio.NewSimpleAction(name, nil)
-	activate := func(_ gio.SimpleAction, p uintptr) {
-		switch v := fn.(type) {
-		case func() error:
-			m.app.errThread(func() error {
-				defer m.loading()()
-				return v()
-			})
-		case func():
-			v()
-		default:
-			panic(fmt.Sprintf("unhandled function type: %T", fn))
+		action := gio.NewSimpleAction(name, nil)
+		activate := func(_ gio.SimpleAction, p uintptr) {
+			switch v := fn.(type) {
+			case func() error:
+				m.app.errThread(func() error {
+					return v()
+				})
+			case func():
+				v()
+			default:
+				panic(fmt.Sprintf("unhandled function type: %T", fn))
+			}
 		}
+		action.ConnectActivate(&activate)
+		m.win.AddAction(action)
+		action.Unref()
 	}
-	action.ConnectActivate(&activate)
-	m.win.AddAction(action)
-	action.Unref()
-}
 
-func (m *manager) loading() func() {
-	var bar adw.HeaderBar
-	m.builder.GetObject("headerbar").Cast(&bar)
+	tags := gutil.GetObject[gtk.StringList](m.builder, "wine_tags")
+	selectedTag := gutil.GetObject[gtk.DropDown](m.builder, "wine_tag")
+	gutil.ConnectBuilderSimple(m.builder, "wine_updater", "show", func() {
+		if tags.GetNItems() > 1 {
+			return
+		}
+		slog.Info("Fetching releases")
 
-	spinner := adw.NewSpinner()
-	gutil.IdleAdd(func() {
-		bar.PackStart(&spinner.Widget)
-		bar.SetMarginStart(6)
-		bar.SetMarginEnd(6)
+		tag, err := filepath.EvalSymlinks(dirs.WinePath)
+		if err == nil {
+			tag, _ = strings.CutPrefix(filepath.Base(tag), dirs.TagPrefix)
+			tags.Append(tag)
+			selectedTag.SetSelected(1)
+		}
+
+		m.app.errThread(func() error {
+			client := github.NewClient(nil)
+			ctx := context.Background()
+
+			releases, _, err := client.Repositories.ListReleases(
+				ctx, "vinegarhq", "kombucha", nil)
+			if err != nil {
+				return err
+			}
+
+			for _, release := range releases {
+				if *release.TagName == tag {
+					continue
+				}
+				gutil.IdleAdd(func() {
+					tags.Append(*release.TagName)
+				})
+			}
+
+			return nil
+		})
 	})
-	return func() {
-		gutil.IdleAdd(func() {
-			bar.Remove(&spinner.Widget)
-			m.updateRunContent()
+
+	wineRow := gutil.GetObject[adw.ActionRow](m.builder, "wine_row")
+	updateWine := gutil.GetObject[gtk.Button](m.builder, "wine_confirm")
+
+	cnfcb := func(_ gtk.Button) {
+		spin := adw.NewSpinner()
+		wineRow.SetSensitive(false)
+		wineRow.AddSuffix(&spin.Widget)
+		sel := gtk.StringObjectNewFromInternalPtr(
+			selectedTag.GetSelectedItem().Ptr)
+		m.app.errThread(func() error {
+			defer gutil.IdleAdd(func() {
+				wineRow.SetSensitive(true)
+				wineRow.Remove(&spin.Widget)
+			})
+			return a.updateWine(sel.GetString(), false)
 		})
 	}
-}
+	updateWine.ConnectClicked(&cnfcb)
 
-func (m *manager) updateRunContent() {
-	var wine adw.HeaderBar
-	m.builder.GetObject("wine-prefgroup").Cast(&wine)
-	wine.SetSensitive(m.pfx.Exists())
-
-	var c adw.ButtonContent
-	m.builder.GetObject("run-content").Cast(&c)
-	c.SetIconName("media-playback-start-symbolic")
-	if len(m.boot.procs) > 0 {
-		c.SetIconName("media-playback-stop-symbolic")
-		c.SetLabel(L("Stop"))
-		return
-	}
-	if m.pfx.Exists() {
-		c.SetLabel(L("Run Studio"))
-	} else {
-		c.SetLabel(L("Initialize"))
-	}
+	return &m
 }
 
 func (m *manager) showToast(s string) {
 	if m == nil {
 		return
 	}
-	var overlay adw.ToastOverlay
-	m.builder.GetObject("overlay").Cast(&overlay)
+	overlay := gutil.GetObject[adw.ToastOverlay](m.builder, "overlay")
 	slog.Info(s)
 
 	gutil.IdleAdd(func() {

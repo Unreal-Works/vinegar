@@ -1,29 +1,37 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"slices"
 	"strings"
 	"syscall"
 
-	"github.com/jwijenbergh/puregotk/v4/glib"
+	"codeberg.org/puregotk/puregotk/v4/glib"
+	. "github.com/pojntfx/go-gettext/pkg/i18n"
 	"github.com/sewnie/wine"
 	"github.com/vinegarhq/vinegar/internal/gutil"
 )
 
+var msgUnexpectedExit = "Studio has been terminated or has exited unexpectedly," +
+	" possibly due to too much memory usage or an unexpected software fault."
+
+func (b *bootstrapper) commandPath() string {
+	return filepath.Join(b.dir, "RobloxStudioBeta.exe")
+}
+
 func (b *bootstrapper) command(args ...string) (*wine.Cmd, error) {
-	cmd := b.pfx.Wine(filepath.Join(b.dir, "RobloxStudioBeta.exe"), args...)
+	cmd := b.pfx.Wine(b.commandPath(), args...)
 	if cmd.Err != nil {
 		return nil, cmd.Err
 	}
 
-	if len(args) > 0 && strings.HasPrefix(args[0], "roblox-studio:1") {
-		cmd.Args = append([]string{"-protocolString"}, cmd.Args...)
-	} else if len(args) > 0 && strings.HasPrefix(args[0], "roblox-studio-auth:") {
+	// This is an authentication call, which is ran to the main Studio instance,
+	// no point to run this with the launcher or seperate desktop.
+	if len(args) > 0 && strings.HasPrefix(args[0], "roblox-studio-auth:") {
 		return cmd, nil
 	}
 
@@ -31,6 +39,7 @@ func (b *bootstrapper) command(args ...string) (*wine.Cmd, error) {
 	// an entirely new Wineprefix for this feature.
 	if d := string(b.cfg.Studio.Desktop); d != "" {
 		cmd.Args = append([]string{
+			cmd.Args[0],
 			"explorer", "/desktop=" + glib.UuidStringRandom() + "," + d,
 		}, cmd.Args[1:]...)
 	}
@@ -54,7 +63,7 @@ func (b *bootstrapper) execute(args ...string) error {
 		return err
 	}
 
-	slog.Info("Running Studio!", "cmd", cmd)
+	b.message(L("Launching Studio"), "cmd", cmd)
 
 	c := make(chan os.Signal, 1)
 	signal.Notify(c, syscall.SIGINT, syscall.SIGTERM)
@@ -67,7 +76,7 @@ func (b *bootstrapper) execute(args ...string) error {
 
 		// Only kill Roblox if it hasn't exited
 		if cmd.ProcessState == nil {
-			slog.Warn("Killing Roblox", "pid", cmd.Process.Pid)
+			slog.Debug("Killing Roblox", "pid", cmd.Process.Pid)
 			cmd.Process.Kill()
 		}
 	}()
@@ -76,27 +85,30 @@ func (b *bootstrapper) execute(args ...string) error {
 		return err
 	}
 
-	b.procs = append(b.procs, cmd.Process)
+	b.count++
 	defer func() {
-		b.procs = slices.DeleteFunc(b.procs, func(p *os.Process) bool {
-			return p == cmd.Process
-		})
+		b.count--
 	}()
 
 	gutil.IdleAdd(func() {
 		b.win.SetVisible(false)
 	})
 
-	if err := b.registerGameMode(cmd.Process.Pid); err != nil {
-		slog.Error("Failed to register with GameMode", "err", err)
-	}
+	cmd.Process.WithHandle(func(h uintptr) {
+		if err := b.registerGame(h); err != nil {
+			slog.Error("Failed to register with GameMode", "err", err)
+		}
+	})
 
 	err = cmd.Wait()
 
 	if cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == -1 {
 		signal := cmd.ProcessState.Sys().(syscall.WaitStatus).Signal()
-		slog.Warn("Roblox was killed!", "signal", signal)
-		return nil
+		if signal != syscall.SIGINT {
+			return nil
+		}
+
+		return errors.New(L(msgUnexpectedExit))
 	}
 
 	return err

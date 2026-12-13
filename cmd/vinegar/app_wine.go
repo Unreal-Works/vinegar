@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
+	"codeberg.org/puregotk/puregotk/v4/adw"
 	"github.com/adrg/xdg"
 	"github.com/google/go-github/v80/github"
 	"github.com/sewnie/wine"
@@ -20,22 +22,38 @@ import (
 	. "github.com/pojntfx/go-gettext/pkg/i18n"
 )
 
+var (
+	updateCheck = time.Hour * 24 * 6
+)
+
 // Reports whether a Wine Prefix was initialized.
 func (a *app) prepareWine() (bool, error) {
 	firstRun := !a.pfx.Exists()
 
-	_, err := os.Stat(dirs.WinePath)
-	// Check against symlink in case the default is empty (musl)
-	if string(a.cfg.Studio.WineRoot) == dirs.WinePath && err != nil {
-		if err := a.updateWine(); err != nil {
+	a.boot.message(L("Setting up Wine"), "first-time", firstRun)
+
+	if string(a.cfg.Studio.WineRoot) == dirs.WinePath {
+		cmd := a.pfx.Wine("")
+		stat, err := os.Stat(dirs.WinePath)
+		// Use the modified time of the Kombucha symlink as a "last checked"
+		// marker, and abort if the Wine executable is corrupt.
+		if err == nil && cmd.Err == nil &&
+			time.Now().Sub(stat.ModTime()) < updateCheck {
+			goto chicken
+		}
+
+		if err := a.updateWine("Latest", cmd.Err != nil); err != nil {
 			return false, fmt.Errorf("dl: %w", err)
 		}
+
+		if err := os.Chtimes(dirs.WinePath, time.Time{}, time.Now()); err != nil {
+			return false, fmt.Errorf("mark: %w", err)
+		}
 	}
+chicken:
 	if a.pfx.Running() {
 		return false, nil
 	}
-
-	a.boot.message(L("Setting up Wine"), "first-time", firstRun)
 
 	if err := a.pfx.Prepare(); err != nil {
 		return firstRun, err
@@ -55,13 +73,12 @@ func (a *app) prepareWine() (bool, error) {
 	folders.SetValue("My Pictures", dirs.Windows(xdg.UserDirs.Pictures))
 
 	a.boot.message(L("Updating Paths"))
-	err = a.pfx.RegistryImportKey(folders)
+	err := a.pfx.RegistryImportKey(folders)
 	if err != nil {
 		return true, fmt.Errorf("paths: %w", err)
 	}
 
-	// Required for app data to propagate, and also prepares
-	// the application environment.
+	// Restart wineserver for wineboot to update app data internally.
 	if err := a.pfx.Boot(wine.BootRestart).Run(); err != nil {
 		return true, fmt.Errorf("restart: %w", err)
 	}
@@ -73,43 +90,43 @@ func (a *app) prepareWine() (bool, error) {
 	return true, nil
 }
 
-func (a *app) updateWine() error {
+func (a *app) updateWine(needle string, force bool) error {
 	client := github.NewClient(nil)
 	ctx := context.Background()
 
-	release, _, err := client.Repositories.GetLatestRelease(ctx, "vinegarhq", "kombucha")
+	var release *github.RepositoryRelease
+	var err error
+	if needle == "Latest" {
+		release, _, err = client.Repositories.GetLatestRelease(ctx, "vinegarhq", "kombucha")
+	} else {
+		release, _, err = client.Repositories.GetReleaseByTag(ctx, "vinegarhq", "kombucha", needle)
+	}
 	if err != nil {
 		return fmt.Errorf("release: %w", err)
 	}
 
 	tag := release.GetTagName()
-	dir := filepath.Join(dirs.Data, "kombucha-"+tag)
+	dir := filepath.Join(dirs.Data, dirs.TagPrefix+tag)
 
-	slog.Info("Fetched Wine build",
-		"tag", tag, "released", release.PublishedAt.Time)
+	log := slog.With("tag", tag, "released", release.PublishedAt.Time)
 
 	if _, err := os.Stat(dirs.WinePath); err == nil {
-		path, err := os.Readlink(dirs.WinePath)
+		name, err := os.Readlink(dirs.WinePath)
 		if err != nil {
 			return fmt.Errorf("readlink: %w", err)
 		}
-		if filepath.Base(path) == filepath.Base(dir) {
-			a.mgr.showToast(L("Build up to date"))
+		if filepath.Base(dir) == name && !force {
+			log.Info("Wine build up to date")
 			return nil
 		}
 
-		slog.Info("Removing old Wine build", "name", path)
-		if err := os.RemoveAll(path); err != nil {
+		slog.Info("Removing old Wine build", "name", name)
+		if err := os.RemoveAll(filepath.Join(filepath.Dir(dirs.WinePath), name)); err != nil {
 			return fmt.Errorf("remove build: %w", err)
-		}
-
-		if err := os.Remove(dirs.WinePath); err != nil {
-			return fmt.Errorf("remove link: %w", err)
 		}
 	}
 
 	if _, err := os.Stat(dir); err == nil {
-		slog.Info("Wine build already present!")
 		goto install
 	}
 
@@ -118,51 +135,60 @@ func (a *app) updateWine() error {
 		return errors.New("expected single .tar.xz release")
 	}
 
-	{
-		url := release.Assets[0].GetBrowserDownloadURL()
-
-		slog.Info("Downloading Wine build", "url", url)
-		if err := netutil.ExtractURL(url, dirs.Data); err != nil {
-			return err
-		}
-	}
-
-	if a.mgr != nil {
-		a.mgr.showToast(L("Updated Wine"))
+	log.Info("Fetching Wine build")
+	if err := netutil.ExtractURL(
+		release.Assets[0].GetBrowserDownloadURL(), dirs.Data,
+	); err != nil {
+		return err
 	}
 
 install:
+	if err := os.RemoveAll(dirs.WinePath); err != nil {
+		return fmt.Errorf("remove link: %w", err)
+	}
 	if err := os.Symlink("kombucha-"+tag, dirs.WinePath); err != nil {
 		return fmt.Errorf("create link: %w", err)
 	}
 
-	slog.Info("Set local Wine installation", "tag", tag)
+	log.Info("Updated Wine build configuration")
 
-	// re-initializes the wine prefix struct
-	a.applyConfig()
-
-	if a.cfg.Studio.WineRoot.IsDefault() {
+	// No need to save wineroot is already set
+	if a.cfg.Studio.WineRoot == dirs.WinePath {
 		return nil
 	}
-	// BUG: this is would not be reflected in the manager
-	a.cfg.Studio.WineRoot.SetDefault()
 
-	if err := a.cfg.Save(); err != nil {
-		return fmt.Errorf("update config: %w", err)
+	if path := dirs.WinePath; a.mgr != nil {
+		// Thanks to the signals setup in the bindings procedure, this
+		// will also handle setting the wine root as well.
+		gutil.IdleAdd(func() {
+			row := gutil.GetObject[adw.ActionRow](a.mgr.builder, "wine_row")
+			row.SetSubtitle(path)
+		})
+		return nil
 	}
+	a.cfg.Studio.WineRoot = dirs.WinePath
+
+	// Reload current configuration and save
+	a.ActivateAction("win.save", nil)
+
 	return nil
 }
 
 // Implements io.Writer for reading the log from Wine
 func (a *app) Write(b []byte) (int, error) {
 	for line := range strings.SplitSeq(string(b[:len(b)-1]), "\n") {
-		// XXXX:channel:class OutputDebugStringA "[FLog::Foo] Message"
-		if a.boot != nil && len(line) >= 39 && line[19:37] == "OutputDebugStringA" {
-			// Avoid "\n" calls to OutputDebugStringA
-			if len(line) >= 44 {
+		// This is a fragile way of retrieving the log, as Wine changes the format
+		// in random sets of releases. Otherwise, fsnotify along with tail
+		// would have to be used to watch the log file directory for any files
+		// and continously read from it instead of the Wine log, which is limited
+		// to only 300 characters. This may not work for all releases of Wine.
+		//
+		// XXXX:warn:debugstr:OutputDebugStringA "2026-04-27T14:57:01.636Z ... [FLog::Foo] Message"
+		if len(line) >= 39 && line[19:37] == "OutputDebugStringA" {
+			if len(line) >= 44 { // Ignore newlines
 				a.boot.handleRobloxLog(line[39 : len(line)-1])
 			}
-			return len(b), nil
+			continue
 		}
 
 		a.handleWineLog(line)
@@ -224,7 +250,7 @@ func (a *app) updateWineTheme() {
 	// refresh its theme, run a small application to open a GUI for just a
 	// second. Yes this results in a flicker and requires the user to
 	// focus on Studio, but there's no other way to allow live updates :/
-	if len(a.boot.procs) > 0 {
+	if a.boot.count > 0 {
 		_ = a.pfx.Wine("start", "cmd", "/c", "exit").Run()
 	}
 }

@@ -1,5 +1,5 @@
 <?xml version='1.0' encoding='UTF-8'?>
-<!-- Created with Cambalache 0.96.3 -->
+<!-- Created with Cambalache 1.2.0 -->
 <interface domain="vinegar">
   <!-- interface-name manager.ui -->
   <requires lib="gio" version="2.0"/>
@@ -33,49 +33,7 @@
                     <child>
                       <object class="AdwPreferencesPage" id="main-page">
                         <child>
-                          <object class="AdwPreferencesGroup">
-                            <child>
-                              <object class="GtkBox">
-                                <property name="halign">center</property>
-                                <property name="hexpand">False</property>
-                                <property name="homogeneous">False</property>
-                                <property name="spacing">6</property>
-                                <property name="valign">fill</property>
-                                <property name="vexpand">False</property>
-                                <child>
-                                  <object class="GtkButton">
-                                    <property name="action-name">win.run</property>
-                                    <property name="child">
-                                      <object class="AdwButtonContent" id="run-content">
-                                        <property name="icon-name">mail-mark-junk-symbolic</property>
-                                        <property name="label" translatable="yes">Uninitialized</property>
-                                      </object>
-                                    </property>
-                                    <style>
-                                      <class name="pill"/>
-                                      <class name="suggested-action"/>
-                                    </style>
-                                  </object>
-                                </child>
-                                <child>
-                                  <object class="GtkMenuButton">
-                                    <property name="active">False</property>
-                                    <property name="has-frame">True</property>
-                                    <property name="icon-name">view-more-symbolic</property>
-                                    <property name="menu-model">run-menu</property>
-                                    <property name="primary">False</property>
-                                    <property name="valign">center</property>
-                                    <style>
-                                      <class name="circular"/>
-                                    </style>
-                                  </object>
-                                </child>
-                              </object>
-                            </child>
-                          </object>
-                        </child>
-                        <child>
-                          <object class="AdwPreferencesGroup" id="wine-prefgroup">
+                          <object class="AdwPreferencesGroup" id="components_group">
                             <property name="header-suffix">
                               <object class="GtkMenuButton">
                                 <property name="icon-name">system-run-symbolic</property>
@@ -94,11 +52,72 @@
                                 </style>
                               </object>
                             </property>
-                            <property name="sensitive">False</property>
+                            <property name="sensitive">True</property>
                             <property name="separate-rows">False</property>
                             <property name="title" translatable="yes">Components</property>
                             <child>
-                              <object class="AdwActionRow" id="winecfg">
+                              <object class="AdwSwitchRow" id="webpages_row">
+                                <property name="subtitle">Used for certain UI elements and logging in</property>
+                                <property name="title">Web Pages</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwActionRow" id="wine_row">
+                                <property name="title">Wine Installation</property>
+                                <child>
+                                  <object class="GtkMenuButton" id="wine_update">
+                                    <property name="icon-name">folder-download-symbolic</property>
+                                    <property name="popover">
+                                      <object class="GtkPopover" id="wine_updater">
+                                        <property name="child">
+                                          <object class="GtkBox">
+                                            <property name="spacing">8</property>
+                                            <child>
+                                              <object class="GtkDropDown" id="wine_tag">
+                                                <property name="model">
+                                                  <object class="GtkStringList" id="wine_tags">
+                                                    <items>
+                                                      <item>Latest</item>
+                                                    </items>
+                                                  </object>
+                                                </property>
+                                                <property name="selected">0</property>
+                                              </object>
+                                            </child>
+                                            <child>
+                                              <object class="GtkButton" id="wine_confirm">
+                                                <property name="icon-name">adw-entry-apply-symbolic</property>
+                                                <style>
+                                                  <class name="suggested-action"/>
+                                                </style>
+                                              </object>
+                                            </child>
+                                          </object>
+                                        </property>
+                                      </object>
+                                    </property>
+                                    <property name="sensitive">True</property>
+                                    <property name="valign">center</property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkButton" id="wine_revert">
+                                    <property name="icon-name">edit-undo-symbolic</property>
+                                    <property name="valign">center</property>
+                                    <property name="vexpand">False</property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="GtkButton" id="wine_select">
+                                    <property name="icon-name">document-open-symbolic</property>
+                                    <property name="valign">center</property>
+                                  </object>
+                                </child>
+                                <style/>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwActionRow">
                                 <property name="action-name">win.winecfg</property>
                                 <property name="activatable">True</property>
                                 <property name="title" translatable="yes">Advanced Wine Settings</property>
@@ -107,6 +126,201 @@
                                     <property name="icon-name">go-next-symbolic</property>
                                   </object>
                                 </child>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwPreferencesGroup" id="display_group">
+                            <property name="title">Display</property>
+                            <child>
+                              <object class="AdwComboRow" id="renderer_row">
+                                <property name="model">
+                                  <object class="GtkStringList">
+                                    <items>
+                                      <item>WineD3D</item>
+                                      <item>WineD3D (Legacy)</item>
+                                      <item>DXVK</item>
+                                      <item>DXVK (Legacy)</item>
+                                      <item>Vulkan</item>
+                                    </items>
+                                  </object>
+                                </property>
+                                <property name="subtitle">Determines performance and compatibility</property>
+                                <property name="title">Graphics Mode</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwExpanderRow" id="desktop_row">
+                                <property name="show-enable-switch">True</property>
+                                <property name="subtitle">Create an isolated window for each instance</property>
+                                <property name="title">Virtual Desktops</property>
+                                <child>
+                                  <object class="AdwEntryRow" id="resolution_entry">
+                                    <property name="title">Window resolution (eg. 1920x1080)</property>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwComboRow" id="cards_row">
+                                <property name="model">
+                                  <object class="GtkStringList" id="cards">
+                                    <items>
+                                      <item>System Default</item>
+                                    </items>
+                                  </object>
+                                </property>
+                                <property name="selected">0</property>
+                                <property name="subtitle">Select a discrete or specific card for rendering</property>
+                                <property name="title">Graphics Card</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwExpanderRow" id="dpi_row">
+                                <property name="enable-expansion">False</property>
+                                <property name="show-enable-switch">True</property>
+                                <property name="subtitle">Handle DPI scaling to your input or desktop</property>
+                                <property name="title">Manual HiDPI Scaling</property>
+                                <child>
+                                  <object class="AdwSpinRow" id="dpi_spin">
+                                    <property name="adjustment">
+                                      <object class="GtkAdjustment">
+                                        <property name="lower">96.0</property>
+                                        <property name="step-increment">24.0</property>
+                                        <property name="upper">480.0</property>
+                                        <property name="value">96.0</property>
+                                      </object>
+                                    </property>
+                                    <property name="subtitle">Set a custom DPI</property>
+                                    <property name="title">Scaling Factor</property>
+                                    <child type="suffix">
+                                      <object class="GtkButton" id="dpi_apply">
+                                        <property name="icon-name">adw-entry-apply-symbolic</property>
+                                        <property name="valign">center</property>
+                                        <style>
+                                          <class name="suggested-action"/>
+                                          <class name="apply-button"/>
+                                        </style>
+                                      </object>
+                                    </child>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwPreferencesGroup" id="behavior_group">
+                            <property name="title">Behavior</property>
+                            <child>
+                              <object class="AdwEntryRow" id="launcher_row">
+                                <property name="show-apply-button">True</property>
+                                <property name="title">Launcher Command (ex. gamescope)</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwSwitchRow" id="discord_row">
+                                <property name="subtitle">Display your development status on your Discord profile</property>
+                                <property name="title">Share Activity on Discord</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwSwitchRow" id="gamemode_row">
+                                <property name="subtitle">Apply system optimizations if available</property>
+                                <property name="title">GameMode</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwSwitchRow" id="debug_row">
+                                <property name="subtitle">Enable full Wine logging and Log Roblox API requests</property>
+                                <property name="title">Debug</property>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwPreferencesGroup">
+                            <property name="separate-rows">True</property>
+                            <child>
+                              <object class="AdwExpanderRow" id="env_row">
+                                <property name="title">Environment Variables</property>
+                                <child type="suffix">
+                                  <object class="GtkMenuButton">
+                                    <property name="icon-name">list-add-symbolic</property>
+                                    <property name="popover">
+                                      <object class="GtkPopover" id="env_popover">
+                                        <property name="child">
+                                          <object class="GtkEntry" id="env_entry">
+                                            <property name="placeholder-text">WINEDEBUG</property>
+                                          </object>
+                                        </property>
+                                      </object>
+                                    </property>
+                                    <property name="valign">center</property>
+                                    <style>
+                                      <class name="flat"/>
+                                    </style>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwExpanderRow" id="fflags_row">
+                                <property name="title">Fast Flags</property>
+                                <child type="suffix">
+                                  <object class="GtkMenuButton">
+                                    <property name="icon-name">list-add-symbolic</property>
+                                    <property name="popover">
+                                      <object class="GtkPopover" id="fflag_popover">
+                                        <property name="child">
+                                          <object class="GtkBox">
+                                            <property name="spacing">8</property>
+                                            <child>
+                                              <object class="GtkEntry" id="fflag_name">
+                                                <property name="placeholder-text">DFIntTaskSchedulerTargetFps</property>
+                                              </object>
+                                            </child>
+                                            <child>
+                                              <object class="GtkDropDown" id="fflag_type">
+                                                <property name="model">
+                                                  <object class="GtkStringList">
+                                                    <items>
+                                                      <item>Number</item>
+                                                      <item>Boolean</item>
+                                                      <item>String</item>
+                                                    </items>
+                                                  </object>
+                                                </property>
+                                              </object>
+                                            </child>
+                                          </object>
+                                        </property>
+                                      </object>
+                                    </property>
+                                    <property name="valign">center</property>
+                                    <style>
+                                      <class name="flat"/>
+                                    </style>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwPreferencesGroup" id="deployment_group">
+                            <property name="title">Deployment Overrides</property>
+                            <child>
+                              <object class="AdwEntryRow" id="version_row">
+                                <property name="show-apply-button">True</property>
+                                <property name="title">Forced Deployment Version</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwEntryRow" id="channel_row">
+                                <property name="show-apply-button">True</property>
+                                <property name="title">Authenticated/Public Update Channel</property>
                               </object>
                             </child>
                           </object>
@@ -194,27 +408,29 @@
       </object>
     </child>
   </object>
-  <menu id="run-menu">
+  <menu id="app-menu">
+    <item>
+      <attribute name="action">win.open-data</attribute>
+      <attribute name="label" translatable="yes">Open Files</attribute>
+    </item>
+    <item>
+      <attribute name="action">win.open-logs</attribute>
+      <attribute name="label" translatable="yes">Open Logs</attribute>
+    </item>
+    <item>
+      <attribute name="action">win.clear-cache</attribute>
+      <attribute name="label" translatable="yes">Clear Cache</attribute>
+    </item>
+    <item>
+      <attribute name="action">win.about</attribute>
+      <attribute name="label" translatable="yes">About Vinegar</attribute>
+    </item>
     <section>
       <item>
         <attribute name="action">win.prefix-kill</attribute>
         <attribute name="icon">process-stop-symbolic</attribute>
         <attribute name="label" translatable="yes">Stop Processes</attribute>
       </item>
-    </section>
-    <section>
-      <item>
-        <attribute name="action">win.open-data</attribute>
-        <attribute name="label" translatable="yes">Open Files</attribute>
-      </item>
-    </section>
-    <section>
-      <item>
-        <attribute name="action">win.update</attribute>
-        <attribute name="label" translatable="yes">Update Wine Installation</attribute>
-      </item>
-    </section>
-    <section>
       <item>
         <attribute name="action">win.delete-studio</attribute>
         <attribute name="label" translatable="yes">Uninstall Studio</attribute>
@@ -224,19 +440,5 @@
         <attribute name="label" translatable="yes">Delete Prefix Data</attribute>
       </item>
     </section>
-  </menu>
-  <menu id="app-menu">
-    <item>
-      <attribute name="action">win.about</attribute>
-      <attribute name="label" translatable="yes">About Vinegar</attribute>
-    </item>
-    <item>
-      <attribute name="action">win.clear-cache</attribute>
-      <attribute name="label" translatable="yes">Clear Cache</attribute>
-    </item>
-    <item>
-      <attribute name="action">win.open-logs</attribute>
-      <attribute name="label" translatable="yes">Open Logs</attribute>
-    </item>
   </menu>
 </interface>

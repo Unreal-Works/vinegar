@@ -1,30 +1,38 @@
 package main
 
 import (
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 
-	"github.com/jwijenbergh/puregotk/v4/adw"
-	"github.com/jwijenbergh/puregotk/v4/gio"
-	"github.com/jwijenbergh/puregotk/v4/gtk"
+	"codeberg.org/puregotk/puregotk/v4/adw"
+	"codeberg.org/puregotk/puregotk/v4/gio"
+	"codeberg.org/puregotk/puregotk/v4/glib"
+	"codeberg.org/puregotk/puregotk/v4/gtk"
 	"github.com/sewnie/rbxweb"
 	"github.com/sewnie/wine"
 	"github.com/vinegarhq/vinegar/internal/config"
 	"github.com/vinegarhq/vinegar/internal/dirs"
 	"github.com/vinegarhq/vinegar/internal/gutil"
 	"github.com/vinegarhq/vinegar/internal/logging"
+	"github.com/vinegarhq/vinegar/internal/sysinfo"
+	"golang.org/x/sys/unix"
 
 	. "github.com/pojntfx/go-gettext/pkg/i18n"
 )
 
 type app struct {
 	*adw.Application
+
+	// Current latest version obtained from metainfo.xml
+	version string
 
 	cfg *config.Config
 	pfx *wine.Prefix
@@ -33,11 +41,25 @@ type app struct {
 
 	mgr  *manager // nullable
 	boot *bootstrapper
-
-	keepLog bool
 }
 
 func newApp() *app {
+	b := gutil.ResourceData(gutil.Resource("metainfo.xml"))
+	data := struct {
+		XMLName  xml.Name `xml:"component"`
+		Releases struct {
+			Release []struct {
+				Text    string `xml:",chardata"`
+				Version string `xml:"version,attr"`
+				Date    string `xml:"date,attr"`
+			} `xml:"release"`
+		} `xml:"releases"`
+	}{}
+
+	if err := xml.Unmarshal(b, &data); err != nil {
+		log.Panicln("expected valid appstream:", err)
+	}
+
 	a := app{
 		Application: adw.NewApplication(
 			"org.vinegarhq.Vinegar",
@@ -46,7 +68,8 @@ func newApp() *app {
 			// an effective wrapper for Studio arguments.
 			gio.GApplicationHandlesCommandLineValue,
 		),
-		rbx: rbxweb.NewClient(),
+		version: data.Releases.Release[0].Version,
+		rbx:     rbxweb.NewClient(),
 	}
 
 	startup := a.startup
@@ -92,6 +115,22 @@ func (a *app) startup(_ gio.Application) {
 	slog.SetDefault(slog.New(
 		logging.NewHandler(os.Stderr, slog.LevelInfo)))
 
+	slog.Info("System information",
+		"cpu", sysinfo.CPU.Name,
+		"mem", glib.FormatSizeForDisplay(int64(sysinfo.Memory)),
+		"distro", sysinfo.Distro,
+		"display", sysinfo.Display)
+	slog.Info("DRM Devices",
+		"cards", sysinfo.Cards)
+
+	// ChromeOS allocates 4GB [citation needed] for Crostini.
+	if sysinfo.Memory < 4*1024*1024 && !a.cfg.Debug {
+		a.showError(errors.New(L(
+			"This system does not meet the minimum requirements to run Roblox Studio. " +
+				"It is recommended to run Vinegar with sufficient memory and graphics.")))
+		return
+	}
+
 	a.boot = a.newBootstrapper()
 
 	// Required for GameMode
@@ -102,10 +141,10 @@ func (a *app) startup(_ gio.Application) {
 		a.bus = conn
 	}
 
-	// Whenever the configuration is edited using the manager, if for
-	// any reason an error occur, it would show up and not save the
-	// configuration. Any error that can occur here however such as
-	// I/O failure or the user edited the file manually, bail out.
+	// Any error that can occur here is I/O failure, which
+	// is unrecoverable, unlike the user editing the configuration
+	// manually, which is user error, as the manager validates the
+	// configuration during editing.
 	a.cfg, err = config.Load()
 	if err != nil {
 		a.showError(fmt.Errorf("config error: %w", err))
@@ -118,7 +157,7 @@ func (a *app) startup(_ gio.Application) {
 	sm.ConnectSignal("notify::dark", &cb)
 }
 
-func (a *app) commandLine(_ gio.Application, clPtr uintptr) int {
+func (a *app) commandLine(_ gio.Application, clPtr uintptr) int32 {
 	if a.cfg == nil || a.pfx == nil {
 		return 1
 	}
@@ -133,16 +172,23 @@ func (a *app) commandLine(_ gio.Application, clPtr uintptr) int {
 		args = args[1:] // skip 'run' or 'setup' cmd
 	}
 
-	// Override arguments to prioritize welcome screen
-	if !a.pfx.Exists() && !isSetup && !isRun {
-		args = []string{"manage"}
+	// A missing data directory means this is the first run.
+	_, err := os.Stat(dirs.Data)
+	if err != nil {
+		err := os.MkdirAll(dirs.Data, 0o755)
+		if err != nil {
+			slog.Error("Failed to initialize data directory", "err", err)
+			return 1
+		}
 	}
+	// 'setup' and 'run' are non-interactive, never show the welcome screen.
+	firstRun := err != nil && !isSetup && !isRun
 
 	if isSetup {
 		a.Hold()
 		go func() {
 			defer a.Release()
-			if err := a.boot.setup(); err != nil {
+			if err := a.boot.setupExecute(); err != nil {
 				slog.Error("Setup failed", "err", err)
 				os.Exit(1)
 			}
@@ -152,13 +198,21 @@ func (a *app) commandLine(_ gio.Application, clPtr uintptr) int {
 		return 0
 	}
 
-	if len(args) == 1 && args[0] == "manage" {
+	if firstRun || (len(args) == 1 &&
+		(args[0] == "manage" || args[0] == "config")) {
 		// Prevent multiple windows of manager
 		// existing at once
 		if a.mgr == nil {
 			a.mgr = a.newManager()
 		}
 		a.mgr.win.Present()
+
+		if firstRun {
+			view := gutil.
+				GetObject[adw.NavigationView](a.mgr.builder, "navigation")
+			view.PushByTag("welcome")
+
+		}
 		return 0
 	}
 
@@ -174,13 +228,16 @@ func (a *app) commandLine(_ gio.Application, clPtr uintptr) int {
 }
 
 func (a *app) shutdown(_ gio.Application) {
-	if !a.keepLog && !a.cfg.Debug {
-		_ = os.Remove(logging.Path)
+	if err := a.boot.backupSettings(); err != nil {
+		slog.Error("Failed to backup Studio settings", "err", err)
 	}
-	if a.pfx != nil {
-		_ = a.pfx.Kill()
+
+	// TODO: Wait for studio processes or Wineserver to die
+	if a.boot.count > 1 {
+		slog.Warn("Handing off Wineserver control!")
+	} else {
+		slog.Info("Goodbye!")
 	}
-	slog.Info("Goodbye!")
 }
 
 func (a *app) appInfo() *gio.AppInfoBase {
@@ -217,7 +274,6 @@ func (a *app) errThread(fn func() error) {
 }
 
 func (a *app) showError(e error) {
-	a.keepLog = true
 	slog.Error("Error!", "err", e.Error())
 
 	// In a bootstrapper context, the window is destroyed to show the
@@ -241,6 +297,46 @@ func (a *app) showError(e error) {
 	}
 
 	d.Choose(nil, nil, &ccb, 0)
+}
+
+func (a *app) registerGame(processHandle uintptr) error {
+	if a.bus == nil {
+		return nil
+	}
+
+	req, err := unix.PidfdOpen(os.Getpid(), 0)
+	if err != nil {
+		return err
+	}
+
+	resp, err := a.bus.CallWithUnixFdListSync("org.freedesktop.portal.Desktop",
+		"/org/freedesktop/portal/desktop",
+		"org.freedesktop.portal.GameMode",
+		"RegisterGameByPIDFd",
+		glib.NewVariant("(hh)", processHandle, req),
+		glib.NewVariantType("(i)"),
+		gio.GDbusCallFlagsNoneValue,
+		-1,
+		gio.NewUnixFDListFromArray([]int32{int32(processHandle), int32(req)}, 2),
+		nil,
+		nil,
+	)
+	_ = unix.Close(req)
+	if err != nil {
+		return fmt.Errorf("dbus: %w", err)
+	}
+
+	var res int32
+	resp.Get("(i)", &res)
+	if res < 0 {
+		// The Gamemode is proxied through the XDG portal, so if the gamemode
+		// daemon is not running, the only response returned from the XDG portal
+		// is that the process has been rejected.
+		return errors.New("rejected")
+	}
+	slog.Info("Registered with GameMode", "response", res, "pidfd", processHandle)
+
+	return nil
 }
 
 type debugTransport struct {

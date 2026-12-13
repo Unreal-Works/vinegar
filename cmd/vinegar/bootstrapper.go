@@ -8,11 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
-	"github.com/jwijenbergh/puregotk/v4/adw"
-	"github.com/jwijenbergh/puregotk/v4/gio"
-	"github.com/jwijenbergh/puregotk/v4/glib"
-	"github.com/jwijenbergh/puregotk/v4/gtk"
+	"codeberg.org/puregotk/puregotk/v4/adw"
+	"codeberg.org/puregotk/puregotk/v4/glib"
+	"codeberg.org/puregotk/puregotk/v4/gtk"
+	. "github.com/pojntfx/go-gettext/pkg/i18n"
 	"github.com/sewnie/rbxbin"
 	"github.com/sewnie/wine"
 	"github.com/vinegarhq/vinegar/internal/dirs"
@@ -37,7 +38,10 @@ type bootstrapper struct {
 	dir string
 	bin *rbxbin.Deployment
 
-	procs []*os.Process
+	// amount of Roblox processes that are open
+	count uint
+	// special counter when roblox installation is corrupt
+	reset bool
 
 	rp *studiorpc.StudioRPC
 }
@@ -68,20 +72,6 @@ func (a *app) newBootstrapper() *bootstrapper {
 	return &b
 }
 
-func (b *bootstrapper) performing() func() {
-	var tcb glib.SourceFunc = func(uintptr) bool {
-		b.pbar.Pulse()
-		return true
-	}
-	id := glib.TimeoutAdd(128, &tcb, 0)
-	return func() { glib.SourceRemove(id) }
-}
-
-func (b *bootstrapper) message(msg string, args ...any) {
-	slog.Info(msg, args...)
-	gutil.IdleAdd(func() { b.status.SetLabel(msg) })
-}
-
 func (b *bootstrapper) run(args ...string) error {
 	if b.win.GetApplication() != nil && b.win.IsVisible() {
 		slog.Warn("Bootstrapper currently in setup, ignoring run request")
@@ -97,17 +87,11 @@ func (b *bootstrapper) run(args ...string) error {
 		b.win.SetVisible(false) // Incase bailed out
 	})
 
-	if err := b.setup(); err != nil {
+	if err := b.setupExecute(); err != nil {
 		return fmt.Errorf("setup: %w", err)
 	}
 
-	err := b.execute(args...)
-
-	if err := b.backupSettings(); err != nil {
-		slog.Error("Failed to backup Studio settings", "err", err)
-	}
-
-	return err
+	return b.execute(args...)
 }
 
 func (b *bootstrapper) restoreSettings() error {
@@ -175,20 +159,59 @@ func (b *bootstrapper) handleRobloxLog(line string) {
 				b.showError(err)
 			})
 		}
+	case strings.Contains(line, "launching new studio instance"):
+		slog.Warn("New studio instance ran!")
+		b.count++
+		return
+	case strings.Contains(line, "Asset folder path"):
+		// This message within the roblox binary only appears when
+		// the path is missing.
+		//
+		// Unfortunately, this does not cover missing DLLs if it occurs,
+		// which can happen due to invalid DLL overrides.
+		if b.reset {
+			// bail out, prevent endless looping if it happens
+			return
+		}
+
+		b.reset = true
+
+		// Hold before kill to avoid application closure on upcoming
+		// main studio process closure
+		b.Hold()
+		b.pfx.Kill()
+		b.count = 0 // Prevent race condition by prefix kill guard
+		b.errThread(func() error {
+			// Reinstall studio by re-running the bootstrapper routine
+			if err := os.RemoveAll(dirs.Versions); err != nil {
+				return fmt.Errorf("remove corrupt: %w", err)
+			}
+			defer b.Release()
+			return b.run()
+		})
+	case strings.Contains(line, "RobloxCrashCounter report"):
+		// This error is already shown on an unexpected signal, but the
+		// CrashHandler may take over and override the exit status.
+		//
+		// It is better to show this message on Wine crashing rather
+		// than the CrashHandler log entry..
+		b.showError(errors.New(L(msgUnexpectedExit)))
+	case strings.Contains(line, "About to exit the application"):
+		if b.count > 1 {
+			slog.Warn("Extra studio instance closed!")
+			b.count--
+		}
+		return
 	}
 
 	// time,runtime,code,code2[,level ] ...
 	{
 		entry := strings.SplitN(line, ",", 4)
-		if len(entry) < 3 {
+		if len(entry) < 3 || len(entry[3:]) != 1 {
 			slog.Log(context.Background(), slog.LevelInfo, line)
 			return
 		}
-		entry = entry[3:]
-		if len(entry) != 1 {
-			panic(entry)
-		}
-		line = entry[0]
+		line = entry[3:][0]
 	}
 
 	i := strings.Index(line, " [")
@@ -212,31 +235,16 @@ func (b *bootstrapper) handleRobloxLog(line string) {
 	slog.Log(context.Background(), logging.LevelRoblox.Level(), line)
 }
 
-func (b *bootstrapper) registerGameMode(target int) error {
-	if !b.cfg.Studio.GameMode || b.bus == nil {
-		return nil
+func (b *bootstrapper) performing() func() {
+	var tcb glib.SourceFunc = func(uintptr) bool {
+		b.pbar.Pulse()
+		return true
 	}
+	id := glib.TimeoutAdd(128, &tcb, 0)
+	return sync.OnceFunc(func() { glib.SourceRemove(id) })
+}
 
-	resp, err := b.bus.CallSync("org.freedesktop.portal.Desktop",
-		"/org/freedesktop/portal/desktop",
-		"org.freedesktop.portal.GameMode",
-		"RegisterGame",
-		glib.NewVariant("(i)", target),
-		glib.NewVariantType("(i)"),
-		gio.GDbusCallFlagsNoneValue,
-		-1,
-		nil,
-	)
-	if err != nil {
-		return fmt.Errorf("register: %w", err)
-	}
-	var res int32
-	resp.Get("(i)", &res)
-
-	if res < 0 {
-		return errors.New("rejected by gamemode")
-	}
-	slog.Info("Registered with GameMode", "response", res)
-
-	return nil
+func (b *bootstrapper) message(msg string, args ...any) {
+	slog.Info(msg, args...)
+	gutil.IdleAdd(func() { b.status.SetLabel(msg) })
 }
